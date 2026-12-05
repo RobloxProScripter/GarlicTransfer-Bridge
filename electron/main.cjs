@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, dialog, shell } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog } = require('electron');
 const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 const net = require('node:net');
@@ -6,7 +6,6 @@ const os = require('node:os');
 const path = require('node:path');
 const { startRemoteOracle, stopRemoteOracle } = require('./remote_oracle.cjs');
 const { loadSettings, saveSettings } = require('./config.cjs');
-const { authorizeDevice } = require('./device_auth.cjs');
 const { titleName } = require('./titles.cjs');
 const { accountIdFromBackupDirectory } = require('./account_id.cjs');
 const { pairingPrefixPath, existingPairingPrefix } = require('./pairing_store.cjs');
@@ -15,7 +14,6 @@ let window;
 let active = null;
 let oracle = null;
 let oracleRelay = null;
-let deviceAuthorizationPending = false;
 
 function send(type, detail = {}) {
   if (type === 'entries' && Array.isArray(detail.entries)) {
@@ -51,10 +49,7 @@ function oracleReady(host, port) {
 
 async function ensureOracle(options) {
   if (options.useRemoteOracle) {
-    if (!options.workerKey) {
-      if (window && !window.isDestroyed()) window.webContents.send('device:event', { type: 'required' });
-      throw new Error('Authorize this installation in Settings → Oracle first');
-    }
+    if (!options.workerKey) throw new Error('no server key set — check Oracle settings or disable the remote oracle');
     oracleRelay = await startRemoteOracle({
       serverUrl: options.serverUrl,
       workerKey: options.workerKey,
@@ -492,25 +487,5 @@ ipcMain.handle('transfer:power', () => {
   }
 });
 ipcMain.handle('transfer:cancel', stopActive);
-ipcMain.handle('device:authorize', async (_event, options) => {
-  if (deviceAuthorizationPending) throw new Error('Installation authorization is already in progress');
-  const settings = loadSettings();
-  const serverUrl = String(options?.serverUrl || settings.serverUrl);
-  deviceAuthorizationPending = true;
-  try {
-    const result = await authorizeDevice({
-      serverUrl,
-      name: 'XenoSaves installation',
-      onPending: async detail => {
-        if (window && !window.isDestroyed()) window.webContents.send('device:event', { type: 'pending', ...detail });
-        await shell.openExternal(detail.verificationUri);
-      },
-    });
-    saveSettings({ ...loadSettings(), serverUrl, ...result });
-    return { installationId: result.installationId, authorizedUser: result.authorizedUser };
-  } finally {
-    deviceAuthorizationPending = false;
-  }
-});
 ipcMain.handle('settings:get', () => loadSettings());
 ipcMain.handle('settings:set', (_event, settings) => saveSettings(settings));

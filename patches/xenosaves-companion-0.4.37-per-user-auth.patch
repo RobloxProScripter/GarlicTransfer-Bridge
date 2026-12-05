@@ -1,0 +1,437 @@
+diff --git a/app/src/main/device_auth.cjs b/app/src/main/device_auth.cjs
+new file mode 100644
+index 0000000..564fa53
+--- /dev/null
++++ b/app/src/main/device_auth.cjs
+@@ -0,0 +1,69 @@
++'use strict';
++
++function apiOrigin(serverUrl) {
++  const origin = String(serverUrl || '').trim().replace(/\/+$/, '');
++  if (!/^https?:\/\//i.test(origin)) throw new Error('Enter a valid GarlicSaves server URL');
++  return origin;
++}
++
++async function responseJson(response) {
++  const text = await response.text();
++  try { return JSON.parse(text); }
++  catch { throw new Error(`GarlicSaves returned an invalid response (${response.status})`); }
++}
++
++async function authorizeDevice({
++  serverUrl,
++  name = 'XenoSaves Companion',
++  onPending,
++  fetchImpl = fetch,
++  sleep = ms => new Promise(resolve => setTimeout(resolve, ms)),
++  timeoutMs = 10 * 60 * 1000,
++}) {
++  const origin = apiOrigin(serverUrl);
++  const createdResponse = await fetchImpl(`${origin}/api/v1/device/code`, {
++    method: 'POST',
++    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
++    body: JSON.stringify({ name: String(name).slice(0, 64) }),
++  });
++  const created = await responseJson(createdResponse);
++  if (!createdResponse.ok) throw new Error(created.error || 'Could not start installation authorization');
++  if (!created.device_code || !created.user_code || !created.verification_uri) {
++    throw new Error('GarlicSaves returned an incomplete authorization request');
++  }
++  const verificationUrl = new URL(created.verification_uri);
++  if (!['http:', 'https:'].includes(verificationUrl.protocol)) {
++    throw new Error('GarlicSaves returned an unsafe authorization URL');
++  }
++  if (onPending) await onPending({
++    userCode: created.user_code,
++    verificationUri: created.verification_uri,
++    expiresIn: created.expires_in,
++  });
++
++  const deadline = Date.now() + timeoutMs;
++  const interval = Math.max(3000, Number(created.interval || 3) * 1000);
++  while (Date.now() < deadline) {
++    await sleep(interval);
++    const response = await fetchImpl(`${origin}/api/v1/device/token`, {
++      method: 'POST',
++      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
++      body: JSON.stringify({ device_code: created.device_code }),
++    });
++    const result = await responseJson(response);
++    if (response.status === 202 && result.status === 'authorization_pending') continue;
++    if (response.status === 429) continue;
++    if (!response.ok) throw new Error(result.error || 'Installation authorization failed');
++    if (result.status !== 'authorized' || !result.worker_key || !result.installation_id) {
++      throw new Error('GarlicSaves returned incomplete installation credentials');
++    }
++    return {
++      workerKey: result.worker_key,
++      installationId: result.installation_id,
++      authorizedUser: result.username || '',
++    };
++  }
++  throw new Error('Installation authorization expired; try again');
++}
++
++module.exports = { authorizeDevice };
+diff --git a/app-original/src/main/main.cjs b/app/src/main/main.cjs
+index edcca02..c78bea7 100644
+--- a/app-original/src/main/main.cjs
++++ b/app/src/main/main.cjs
+@@ -42,6 +42,7 @@ const os = require('node:os');
+ const { createReview } = require('./review.cjs');
+ const { createCommunity } = require('./community.cjs');
+ const submission = require('./save/submission.cjs');
++const { authorizeDevice } = require('./device_auth.cjs');
+ 
+ const VERSION = require('../../package.json').version;
+ 
+@@ -505,15 +506,45 @@ function registerIpc() {
+   });
+ 
+   // --- Remote oracle configuration (worker key kept local + never logged) ---
++  let garlicAuthorizationPending = false;
+   ipcMain.handle('companion:oracleStatus', (e) => {
+     if (!trusted(e)) return null;
+-    return { config: oracle.redact(loadOracleConfig()), hasKey: oracle.hasWorkerKey(oracleDir()) };
++    return {
++      config: oracle.redact(loadOracleConfig()),
++      hasKey: oracle.hasWorkerKey(oracleDir()),
++      installation: oracle.loadInstallation(oracleDir()),
++    };
+   });
+   ipcMain.handle('companion:setOracleConfig', (e, raw) => {
+     if (!trusted(e)) return { ok: false, message: 'Not allowed.' };
+     try { const c = saveOracleConfig(raw || {}); logLine(`Remote oracle set: ${c.mode}`); return { ok: true, config: oracle.redact(c) }; }
+     catch (err) { return { ok: false, message: err.message }; }
+   });
++  ipcMain.handle('companion:authorizeGarlic', async (e) => {
++    if (!trusted(e)) return { ok: false, message: 'Not allowed.' };
++    if (garlicAuthorizationPending) return { ok: false, message: 'Authorization is already in progress.' };
++    const cfg = loadOracleConfig();
++    const endpoint = cfg.mode === 'relay' && cfg.endpoint ? cfg.endpoint : 'garlicsaves.com';
++    garlicAuthorizationPending = true;
++    try {
++      const result = await authorizeDevice({
++        serverUrl: `https://${endpoint}`,
++        name: 'XenoSaves Companion',
++        onPending: async detail => {
++          send({ type: 'garlic-auth', stage: 'pending', ...detail });
++          try { await shell.openExternal(detail.verificationUri); } catch { /* use the copy-link fallback */ }
++        },
++      });
++      oracle.saveInstallation(oracleDir(), result);
++      saveOracleConfig({ mode: 'relay', endpoint });
++      logLine('GarlicSaves installation authorized with a per-user credential.');
++      return { ok: true, installationId: result.installationId, authorizedUser: result.authorizedUser };
++    } catch (err) {
++      return { ok: false, message: err.message };
++    } finally {
++      garlicAuthorizationPending = false;
++    }
++  });
+   ipcMain.handle('companion:setWorkerKey', (e, key) => {
+     if (!trusted(e) || typeof key !== 'string') return { ok: false, message: 'Not allowed.' };
+     try { oracle.saveWorkerKey(oracleDir(), key); logLine('Worker key stored securely (local only; never logged).'); return { ok: true, hasKey: true }; }
+@@ -522,7 +553,7 @@ function registerIpc() {
+   ipcMain.handle('companion:clearWorkerKey', (e) => {
+     if (!trusted(e)) return { ok: false };
+     oracle.clearWorkerKey(oracleDir());
+-    logLine('Worker key cleared.');
++    logLine('GarlicSaves authorization cleared.');
+     return { ok: true, hasKey: false };
+   });
+ 
+@@ -574,7 +605,7 @@ function registerIpc() {
+     const cfg = loadOracleConfig();
+     if (cfg.mode !== 'relay') return null;
+     const key = oracle.loadWorkerKey(oracleDir());
+-    if (!key) throw new Error('Add your garlicsaves.com worker key under Transfer service first.');
++    if (!key) throw new Error('Authorize with GarlicSaves under Transfer service first.');
+     return relay.startRelay({ serverUrl: `https://${cfg.endpoint}`, workerKey: key, onLog: transferLog });
+   }
+   // This console's pairing file, importing one made with GarlicTransfer if we have none.
+@@ -1463,10 +1494,7 @@ function registerIpc() {
+     args = { ...args, accountId: resealplan.workerAccountId(args.operation, args.isPs5, args.accountId) };
+     const direct = !!args.direct || garlicdirect.wantsDirect(args.files || []);
+     const files = args.files || [];
+-    // A key the user saved may not be allowed to send saves (garlicsaves.com turns that on per
+-    // key). It is refused before any job exists, so falling back to the built-in key is safe.
+-    const triedKeys = new Set();
+-    let key = direct ? oracle.loadWorkerKey(oracleDir()) : null;
++    const key = direct ? oracle.loadWorkerKey(oracleDir()) : null;
+     for (let run = 1; ; run++) {
+       const onPhase = (ph) => ph.phase !== 'done' && emit({
+         slot, index, total, run, phase: ph.phase, message: ph.message, status: ph.status,
+@@ -1488,14 +1516,6 @@ function registerIpc() {
+           files: files.map((f) => (Buffer.isBuffer(f.data) ? f : { name: f.name, data: fs.readFileSync(f.path) })),
+         });
+       } catch (err) {
+-        if (direct && err && err.code === 'E_WORKER_KEY' && !err.jobId && key !== oracle.DEFAULT_WORKER_KEY && !triedKeys.has(oracle.DEFAULT_WORKER_KEY) && !(signal && signal.aborted)) {
+-          triedKeys.add(key); triedKeys.add(oracle.DEFAULT_WORKER_KEY);
+-          key = oracle.DEFAULT_WORKER_KEY;
+-          emit({ slot, index, total, run, phase: 'retry', message: 'Your saved worker key cannot send saves - using the built-in key' });
+-          if (typeof onLog === 'function') onLog('the saved worker key is not allowed to send saves; trying the built-in key');
+-          run--; // a key swap is not a re-run
+-          continue;
+-        }
+         if (run >= 2 || !(direct ? DIRECT_RERUN : RERUN_CODES).has(err && err.code) || (signal && signal.aborted)) throw err;
+         const why = garlicproxy.explainGarlicError(err);
+         emit({ slot, index, total, run, phase: 'retry', message: `${why.title} — trying once more` });
+diff --git a/app-original/src/main/preload.cjs b/app/src/main/preload.cjs
+index ede0b5a..ac8cee0 100644
+--- a/app-original/src/main/preload.cjs
++++ b/app/src/main/preload.cjs
+@@ -55,6 +55,7 @@ contextBridge.exposeInMainWorld('companion', {
+   listBackups: () => ipcRenderer.invoke('companion:listBackups'),
+   oracleStatus: () => ipcRenderer.invoke('companion:oracleStatus'),
+   setOracleConfig: (cfg) => ipcRenderer.invoke('companion:setOracleConfig', cfg),
++  authorizeGarlic: () => ipcRenderer.invoke('companion:authorizeGarlic'),
+   setWorkerKey: (key) => ipcRenderer.invoke('companion:setWorkerKey', String(key)),
+   clearWorkerKey: () => ipcRenderer.invoke('companion:clearWorkerKey'),
+   browseConsole: (params) => ipcRenderer.invoke('companion:browseConsole', params),
+diff --git a/app-original/src/main/transport/garlicdirect.cjs b/app/src/main/transport/garlicdirect.cjs
+index 328eb32..29b63b8 100644
+--- a/app-original/src/main/transport/garlicdirect.cjs
++++ b/app/src/main/transport/garlicdirect.cjs
+@@ -387,6 +387,7 @@ async function garlicDirectJob({ serverUrl, workerKey, operation, files = [], fi
+   }
+   if (!sub) throw gErr('E_SUBMIT_UNKNOWN', 'the job request was not accepted');
+   jobId = String(sub.job_id);
++  const jobHeaders = { ...keyHdr, 'X-Job-Token': String(sub.job_token || '') };
+   say(`job ${jobId.slice(0, 8)} queued`);
+   emit('queued', { status: 'queued', message: 'Waiting in the worker queue', sinceChangeMs: 0 });
+ 
+@@ -397,7 +398,7 @@ async function garlicDirectJob({ serverUrl, workerKey, operation, files = [], fi
+     if (Date.now() - pollStart > T.pollBudgetMs) throw gErr('E_TIMEOUT', `the save worker did not finish within ${Math.round(T.pollBudgetMs / 60000)} minutes`, { jobId });
+     await sleep(T.pollEveryMs);
+     let r = null;
+-    try { r = await request(`${base}/api/v1/jobs/${encodeURIComponent(jobId)}`, { headers: keyHdr, idleMs: T.smallMs, capMs: T.smallMs, signal }); }
++    try { r = await request(`${base}/api/v1/jobs/${encodeURIComponent(jobId)}`, { headers: jobHeaders, idleMs: T.smallMs, capMs: T.smallMs, signal }); }
+     catch (e) { if (e.code === 'E_CANCELLED') throw e; r = null; }
+     if (r) checkGate(r, 'status check');
+     const j = r ? parseJson(r.buf) : null;
+@@ -439,7 +440,7 @@ async function garlicDirectJob({ serverUrl, workerKey, operation, files = [], fi
+       const dm = { t0: Date.now() };
+       try {
+         const r = await request(`${base}/api/v1/jobs/${encodeURIComponent(jobId)}/result`, {
+-          headers: keyHdr, toFile: tmp, idleMs: T.idleMs, signal,
++          headers: jobHeaders, toFile: tmp, idleMs: T.idleMs, signal,
+           onDown: (n, len) => {
+             got += n; total = len || total;
+             const now = Date.now();
+diff --git a/app-original/src/main/transport/oracle.cjs b/app/src/main/transport/oracle.cjs
+index ad7a79f..9c1e0fc 100644
+--- a/app-original/src/main/transport/oracle.cjs
++++ b/app/src/main/transport/oracle.cjs
+@@ -79,6 +79,7 @@ function resolveSpawnOracle(config, relay) {
+ 
+ // --- worker key: local, secure, never logged, never in argv/env ---
+ function keyPath(dir) { return path.join(dir, 'oracle-worker.key'); }
++function installationPath(dir) { return path.join(dir, 'installation.json'); }
+ 
+ function saveWorkerKey(dir, key) {
+   if (typeof key !== 'string' || !key.trim()) throw new Error('worker key must be a non-empty string');
+@@ -86,25 +87,37 @@ function saveWorkerKey(dir, key) {
+   const p = keyPath(dir);
+   fs.writeFileSync(p, key.trim(), { encoding: 'utf8', mode: 0o600 });
+   try { fs.chmodSync(p, 0o600); } catch { /* best effort on Windows ACLs */ }
++  try { fs.rmSync(installationPath(dir), { force: true }); } catch { /* ignore */ }
+   return p;
+ }
+-// The shared default garlicsaves.com worker key so the Transfer service is ready out of the
+-// box (the owner provided this and confirmed it is safe to share). This is a PRIORITY key
+-// garlicsaves granted for XenoSaves (2026-12-01) so the community no longer hits the shared
+-// rate limit. A key the user saves themselves takes precedence over this default.
+-const DEFAULT_WORKER_KEY = 'gsp_TjUeTlnAhoUMdYTjoweBEgdplEU-kNd9YZoM9Mc37KQ';
+ function loadWorkerKey(dir) {
+   try {
+     const k = fs.readFileSync(keyPath(dir), 'utf8').trim();
+     if (k) return k;
+-  } catch { /* no saved key — use the shared default */ }
+-  return DEFAULT_WORKER_KEY;
++  } catch { /* authorization required */ }
++  return null;
++}
++function hasWorkerKey(dir) { return Boolean(loadWorkerKey(dir)); }
++function saveInstallation(dir, details) {
++  saveWorkerKey(dir, details.workerKey);
++  const metadata = {
++    installationId: String(details.installationId || ''),
++    authorizedUser: String(details.authorizedUser || ''),
++  };
++  fs.writeFileSync(installationPath(dir), JSON.stringify(metadata), { mode: 0o600 });
++  return metadata;
++}
++function loadInstallation(dir) {
++  try { return JSON.parse(fs.readFileSync(installationPath(dir), 'utf8')); }
++  catch { return null; }
++}
++function clearWorkerKey(dir) {
++  try { fs.rmSync(keyPath(dir), { force: true }); } catch { /* ignore */ }
++  try { fs.rmSync(installationPath(dir), { force: true }); } catch { /* ignore */ }
+ }
+-function hasWorkerKey(dir) { return loadWorkerKey(dir) != null; }
+-function clearWorkerKey(dir) { try { fs.rmSync(keyPath(dir), { force: true }); } catch { /* ignore */ } }
+ 
+ module.exports = {
+   isValidHost, isValidPort, normalizeOracleConfig, redact, resolveEndpoint, resolveSpawnOracle,
+   saveWorkerKey, loadWorkerKey, hasWorkerKey, clearWorkerKey, keyPath,
+-  DEFAULT_WORKER_KEY,
++  saveInstallation, loadInstallation,
+ };
+diff --git a/app-original/src/main/transport/relay.cjs b/app/src/main/transport/relay.cjs
+index 8ef9a90..475c52d 100644
+--- a/app-original/src/main/transport/relay.cjs
++++ b/app/src/main/transport/relay.cjs
+@@ -16,7 +16,7 @@
+ 
+ const net = require('node:net');
+ 
+-const JOB_WAIT_MS = 120000;
++const JOB_WAIT_MS = 600000;
+ const POLL_MS = 1000;
+ const HEX = /^[0-9a-f]+$/i;
+ 
+@@ -48,13 +48,14 @@ async function derive({ serverUrl, workerKey, clientHex, serverHex, onLog, fetch
+   if (!sub.ok) throw new Error(subData.error || `oracle server rejected the request (HTTP ${sub.status})`);
+   const jobId = subData.job_id;
+   if (!jobId) throw new Error('oracle server did not return a job id');
++  const jobHeaders = { ...headers, 'X-Job-Token': subData.job_token || '' };
+   log(`worker job ${String(jobId).slice(0, 8)} queued`);
+ 
+   const deadline = Date.now() + waitMs;
+   let finished = false;
+   const seen = new Set();
+   while (Date.now() < deadline) {
+-    const st = await f(`${base}/api/v1/jobs/${encodeURIComponent(jobId)}`, { headers });
++    const st = await f(`${base}/api/v1/jobs/${encodeURIComponent(jobId)}`, { headers: jobHeaders });
+     const data = await readJson(st);
+     if (!st.ok) throw new Error(data.error || 'could not read the worker job');
+     for (const entry of data.logs || []) {
+@@ -66,7 +67,7 @@ async function derive({ serverUrl, workerKey, clientHex, serverHex, onLog, fetch
+   }
+   if (!finished) throw new Error('no volunteer worker finished the job in time - try again in a moment');
+ 
+-  const res = await f(`${base}/api/v1/jobs/${encodeURIComponent(jobId)}/result`, { headers });
++  const res = await f(`${base}/api/v1/jobs/${encodeURIComponent(jobId)}/result`, { headers: jobHeaders });
+   const out = await readJson(res);
+   if (!res.ok) throw new Error(out.error || 'could not download the worker result');
+   const want = { key1: 32, key2: 32, nonce1: 8, nonce2: 8 };
+diff --git a/app-original/src/renderer/app.js b/app/src/renderer/app.js
+index e5c138d..06723e1 100644
+--- a/app-original/src/renderer/app.js
++++ b/app/src/renderer/app.js
+@@ -1190,20 +1190,60 @@ if ($('st-pick')) {
+   }
+   for (const b of wiz.querySelectorAll('.wiz-back')) b.addEventListener('click', () => { const i = STEPS.indexOf(step); if (i > 0) go(STEPS[i - 1]); });
+ 
++  let garlicAuthPending = false;
+   async function syncOracle() {
+     let s; try { s = await window.companion.oracleStatus(); } catch { s = null; }
+     const ready = !!(s && s.config && s.config.mode && s.config.mode !== 'none' && (s.config.mode === 'direct' || s.hasKey));
+-    const el = $('wz-oracle-status'); if (el) el.textContent = (!s || !s.config || s.config.mode === 'none') ? 'not set' : ready ? 'ready' : 'needs a key';
++    const el = $('wz-oracle-status'); if (el) el.textContent = (!s || !s.config || s.config.mode === 'none') ? 'not set' : ready ? 'ready' : 'authorize';
++    if (!garlicAuthPending) {
++      const status = $('wz-garlic-auth-status');
++      if (status) status.textContent = ready && s.installation
++        ? `Authorized${s.installation.authorizedUser ? ` as ${s.installation.authorizedUser}` : ''}. This installation has its own credential.`
++        : 'Authorize this installation with your GarlicSaves account.';
++    }
+     return ready;
+   }
+   if ($('wz-oracle-mode')) $('wz-oracle-mode').addEventListener('change', () => { const d = $('wz-direct-fields'); if (d) d.hidden = $('wz-oracle-mode').value !== 'direct'; });
+   if ($('wz-oracle-save')) $('wz-oracle-save').addEventListener('click', async () => {
+     const mode = $('wz-oracle-mode').value;
+     const cfg = mode === 'direct' ? { mode: 'direct', host: $('wz-oracle-host').value.trim(), port: Number($('wz-oracle-port').value) } : { mode: 'relay', endpoint: 'garlicsaves.com' };
+-    try { await window.companion.setOracleConfig(cfg); const key = $('wz-worker-key').value; if (key) { await window.companion.setWorkerKey(key); $('wz-worker-key').value = ''; } toast('Transfer service saved.'); } catch { toast('Could not save.', true); }
++    try { await window.companion.setOracleConfig(cfg); toast('Transfer service saved.'); } catch { toast('Could not save.', true); }
+     syncOracle();
+   });
+-  if ($('wz-key-clear')) $('wz-key-clear').addEventListener('click', async () => { try { await window.companion.clearWorkerKey(); } catch { /* noop */ } $('wz-worker-key').value = ''; syncOracle(); });
++  if ($('wz-key-clear')) $('wz-key-clear').addEventListener('click', async () => { try { await window.companion.clearWorkerKey(); } catch { /* noop */ } syncOracle(); });
++  if ($('wz-garlic-auth-copy')) $('wz-garlic-auth-copy').addEventListener('click', async () => {
++    const input = $('wz-garlic-auth-url');
++    try { await navigator.clipboard.writeText(input.value); $('wz-garlic-auth-copy').textContent = 'Copied!'; }
++    catch { input.focus(); input.select(); $('wz-garlic-auth-copy').textContent = 'Select link'; }
++    setTimeout(() => { $('wz-garlic-auth-copy').textContent = 'Copy link'; }, 1500);
++  });
++  window.companion.onEvent(m => {
++    if (!m || m.type !== 'garlic-auth' || m.stage !== 'pending') return;
++    $('wz-garlic-auth-url').value = m.verificationUri;
++    $('wz-garlic-auth-code').textContent = m.userCode;
++    $('wz-garlic-auth-fallback').hidden = false;
++    $('wz-garlic-auth-status').textContent = `Approve in your browser. The code expires in ${Math.ceil((m.expiresIn || 600) / 60)} minutes.`;
++  });
++  if ($('wz-authorize-garlic')) $('wz-authorize-garlic').addEventListener('click', async () => {
++    if (garlicAuthPending) return;
++    garlicAuthPending = true;
++    const button = $('wz-authorize-garlic'); button.disabled = true;
++    $('wz-garlic-auth-fallback').hidden = true;
++    $('wz-garlic-auth-status').textContent = 'Starting GarlicSaves authorization…';
++    try {
++      const result = await window.companion.authorizeGarlic();
++      if (!result || !result.ok) throw new Error((result && result.message) || 'Authorization failed.');
++      $('wz-garlic-auth-status').textContent = `Authorized${result.authorizedUser ? ` as ${result.authorizedUser}` : ''}. This installation has its own credential.`;
++      toast('GarlicSaves installation authorized.');
++    } catch (error) {
++      $('wz-garlic-auth-status').textContent = `Authorization failed: ${error.message}`;
++    } finally {
++      garlicAuthPending = false;
++      button.disabled = false;
++      $('wz-garlic-auth-fallback').hidden = true;
++      syncOracle();
++    }
++  });
+ 
+   if ($('wz-fix-firewall')) $('wz-fix-firewall').addEventListener('click', async () => {
+     const btn = $('wz-fix-firewall'); const msg = $('wz-firewall-msg'); const label = btn.textContent;
+@@ -1521,8 +1561,8 @@ if ($('st-pick')) {
+     const ready = await syncOracle();
+     if (!ready) {
+       const wrap = $('wz-oracle-wrap'); if (wrap) wrap.open = true;
+-      toast('Paste your garlicsaves.com worker key under Transfer service, then pick the console again.', true);
+-      if ($('wz-worker-key')) $('wz-worker-key').focus();
++      toast('Authorize with GarlicSaves under Transfer service, then pick the console again.', true);
++      if ($('wz-authorize-garlic')) $('wz-authorize-garlic').focus();
+       return;
+     }
+     let st; try { st = await window.companion.pairStatus(ident()); } catch { st = null; }
+diff --git a/app-original/src/renderer/index.html b/app/src/renderer/index.html
+index dc2f642..f4cb733 100644
+--- a/app-original/src/renderer/index.html
++++ b/app/src/renderer/index.html
+@@ -191,20 +191,28 @@
+               <p id="wz-firewall-msg" class="note" role="status" hidden></p>
+               <div id="wz-consoles" class="consoles"></div>
+               <details class="wiz-adv" id="wz-oracle-wrap" open>
+-                <summary>Transfer service (worker key)&nbsp; <span id="wz-oracle-status" class="mono">checking…</span></summary>
+-                <p class="note">The grab runs through a transfer worker (no jailbreak). Use the volunteer workers at <strong>garlicsaves.com</strong> — paste the worker key from <strong>garlicsaves.com/contribute</strong> — or point at your own oracle.</p>
++                <summary>Transfer service (GarlicSaves account)&nbsp; <span id="wz-oracle-status" class="mono">checking…</span></summary>
++                <p class="note">Authorize this installation with your <strong>GarlicSaves account</strong>. Each PC gets its own credential; no shared worker key is needed. You can still point at your own oracle instead.</p>
+                 <select id="wz-oracle-mode" class="input">
+-                  <option value="relay">Volunteer worker (garlicsaves.com) — needs a worker key</option>
++                  <option value="relay">GarlicSaves — per-user authorization</option>
+                   <option value="direct">My own worker — host : port</option>
+                 </select>
+                 <div id="wz-direct-fields" class="xfer-fields" hidden>
+                   <input id="wz-oracle-host" class="input" type="text" autocomplete="off" placeholder="worker host (IP or name)">
+                   <input id="wz-oracle-port" class="input" type="number" min="1" max="65535" placeholder="port">
+                 </div>
+-                <input id="wz-worker-key" class="input" type="password" autocomplete="off" placeholder="worker key — stored locally, never shown or logged">
+                 <div class="actions">
+-                  <button id="wz-oracle-save" class="btn btn-primary btn-sm" type="button">Save</button>
+-                  <button id="wz-key-clear" class="btn btn-sm" type="button">Clear key</button>
++                  <button id="wz-authorize-garlic" class="btn btn-primary btn-sm" type="button">Authorize with GarlicSaves</button>
++                  <button id="wz-oracle-save" class="btn btn-sm" type="button">Save service</button>
++                  <button id="wz-key-clear" class="btn btn-sm" type="button">Sign out</button>
++                </div>
++                <p id="wz-garlic-auth-status" class="note" role="status">Authorization opens GarlicSaves in your browser.</p>
++                <div id="wz-garlic-auth-fallback" hidden>
++                  <div class="actions">
++                    <input id="wz-garlic-auth-url" class="input" type="text" readonly aria-label="GarlicSaves authorization URL">
++                    <button id="wz-garlic-auth-copy" class="btn btn-sm" type="button">Copy link</button>
++                  </div>
++                  <p class="note">Authorization code: <code id="wz-garlic-auth-code"></code></p>
+                 </div>
+               </details>
+             </div>
