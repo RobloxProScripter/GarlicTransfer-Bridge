@@ -7,14 +7,17 @@ const configPath = app.isPackaged
   ? path.join(app.getPath('userData'), 'config.ini')
   : path.join(__dirname, '..', 'config.ini');
 const fields = [
-  'useRemoteOracle', 'serverUrl', 'workerKey', 'oracleHost', 'oraclePort',
+  'useRemoteOracle', 'serverUrl', 'workerKey', 'workerKeyRevision', 'installationId', 'authorizedUser', 'oracleHost', 'oraclePort',
   'interface', 'hardware', 'output', 'metadata', 'assets',
   'userId', 'titleId', 'entryId', 'userName', 'sourcePort', 'dataPort', 'discoveryPort', 'preferIpv6',
 ];
 const defaults = {
   useRemoteOracle: true,
   serverUrl: 'https://garlicsaves.com',
-  workerKey: 'd398596b0dd4ad811173e3324a94d1cc90246a1c7f75b405a5696eed200b353e',
+  workerKey: '',
+  workerKeyRevision: 2,
+  installationId: '',
+  authorizedUser: '',
   oracleHost: '192.168.0.125',
   oraclePort: 9022,
   interface: 'wlp4s0',
@@ -53,12 +56,19 @@ function loadSettings() {
   } catch (error) {
     if (error.code !== 'ENOENT') throw error;
   }
+  const storedWorkerKey = String(stored.workerKey || '').trim();
+  const storedWorkerKeyRevision = Number(stored.workerKeyRevision || 0);
+  const hasCurrentWorkerKey = storedWorkerKeyRevision === defaults.workerKeyRevision && storedWorkerKey;
   return {
     ...defaults,
     ...stored,
     useRemoteOracle: stored.useRemoteOracle
       ? stored.useRemoteOracle === 'true'
       : defaults.useRemoteOracle,
+    workerKeyRevision: defaults.workerKeyRevision,
+    workerKey: hasCurrentWorkerKey ? storedWorkerKey : defaults.workerKey,
+    installationId: hasCurrentWorkerKey ? stored.installationId || '' : '',
+    authorizedUser: hasCurrentWorkerKey ? stored.authorizedUser || '' : '',
     oraclePort: Number(stored.oraclePort || defaults.oraclePort),
     hardware: Number(stored.hardware || defaults.hardware),
     entryId: Number(stored.entryId || defaults.entryId),
@@ -70,9 +80,10 @@ function loadSettings() {
 }
 
 function saveSettings(settings) {
-  const lines = ['; GarlicTransfer settings'];
+  const lines = ['; XenoSaves settings'];
   for (const field of fields) {
-    const value = field === 'useRemoteOracle' ? Boolean(settings[field]) : settings[field];
+    const value = field === 'workerKeyRevision' ? defaults.workerKeyRevision
+      : field === 'useRemoteOracle' ? Boolean(settings[field]) : settings[field];
     lines.push(`${field}=${value ?? ''}`);
   }
   fs.writeFileSync(configPath, `${lines.join('\n')}\n`, { mode: 0o600 });

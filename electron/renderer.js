@@ -2,7 +2,8 @@ const byId = (id) => document.getElementById(id);
 const controls = {};
 for (const id of [
   'oracleHost', 'interface', 'hardware', 'output', 'metadata', 'assets',
-  'useRemoteOracle', 'serverUrl', 'workerKey', 'settingsSave', 'settingsStatus',
+  'useRemoteOracle', 'serverUrl', 'workerKey', 'workerKeyRevision', 'installationId', 'authorizedUser',
+  'authorizeDeviceBtn', 'deviceAuthStatus', 'deviceAuthFallback', 'deviceAuthUrl', 'deviceAuthCopyBtn', 'deviceAuthCode', 'settingsSave', 'settingsStatus',
   'userSelect', 'userSelectLabel', 'uploadSaveSelect', 'uploadSaveSelectLabel', 'confirmUploadBtn', 'sourcePort', 'dataPort', 'discoveryPort',
   'downloadBtn', 'downloadSelectedBtn', 'uploadBtn', 'finishBtn', 'cancelBtn', 'powerBtn', 'status', 'entries', 'log',
   'consoleSelect', 'discoverBtn', 'accountId', 'findAccountIdBtn', 'pairBtn', 'pairingState', 'preferIpv6', 'selectAllEntries', 'entryCount', 'powerModal',
@@ -29,6 +30,9 @@ function options() {
     useRemoteOracle: controls.useRemoteOracle.checked,
     serverUrl: controls.serverUrl.value.trim(),
     workerKey: controls.workerKey.value.trim(),
+    workerKeyRevision: 2,
+    installationId: controls.installationId.value,
+    authorizedUser: controls.authorizedUser.value,
     clientHost,
     hostId: controls.consoleSelect.selectedOptions[0]?.dataset.hostId || '',
     systemVersion: controls.consoleSelect.selectedOptions[0]?.dataset.firmware || '',
@@ -362,14 +366,66 @@ async function startUpload() {
   }
 }
 
+let deviceAuthorizationPending = false;
 function updateOracleMode() {
   const remote = controls.useRemoteOracle.checked;
   controls.oracleHost.disabled = remote;
-  controls.serverUrl.disabled = !remote;
-  controls.workerKey.disabled = !remote;
+  controls.serverUrl.disabled = !remote || deviceAuthorizationPending;
+  controls.authorizeDeviceBtn.disabled = !remote || deviceAuthorizationPending;
 }
 controls.useRemoteOracle.addEventListener('change', updateOracleMode);
 updateOracleMode();
+
+async function copyAuthorizationLink() {
+  const input = controls.deviceAuthUrl;
+  let copied = false;
+  try {
+    if (!navigator.clipboard?.writeText) throw new Error('Clipboard API unavailable');
+    await navigator.clipboard.writeText(input.value);
+    copied = true;
+  } catch {
+    input.focus();
+    input.select();
+    copied = document.execCommand('copy');
+  }
+  controls.deviceAuthCopyBtn.textContent = copied ? 'Copied!' : 'Select link';
+  if (!copied) { input.focus(); input.select(); }
+  setTimeout(() => { controls.deviceAuthCopyBtn.textContent = 'Copy link'; }, 1500);
+}
+controls.deviceAuthCopyBtn.addEventListener('click', copyAuthorizationLink);
+window.saveTransfer.onDeviceEvent(detail => {
+  if (detail?.type === 'required') {
+    document.querySelector('.tab[data-tab="settings"]')?.click();
+    controls.deviceAuthStatus.textContent = 'Authorization required. Authorize this installation before using the remote oracle.';
+    return;
+  }
+  if (detail?.type === 'pending') {
+    controls.deviceAuthUrl.value = detail.verificationUri;
+    controls.deviceAuthCode.textContent = detail.userCode;
+    controls.deviceAuthFallback.hidden = false;
+    controls.deviceAuthStatus.textContent = `Approve the request in your browser. The code expires in ${Math.ceil((detail.expiresIn || 600) / 60)} minutes.`;
+  }
+});
+controls.authorizeDeviceBtn.addEventListener('click', async () => {
+  if (deviceAuthorizationPending) return;
+  deviceAuthorizationPending = true;
+  controls.settingsSave.disabled = true;
+  controls.deviceAuthFallback.hidden = true;
+  controls.deviceAuthStatus.textContent = 'Starting installation authorization…';
+  updateOracleMode();
+  try {
+    const result = await window.saveTransfer.authorizeDevice({ serverUrl: controls.serverUrl.value.trim() });
+    await loadSettings();
+    controls.deviceAuthStatus.textContent = `Authorized${result.authorizedUser ? ` as ${result.authorizedUser}` : ''}. This installation has its own credential.`;
+  } catch (error) {
+    controls.deviceAuthStatus.textContent = `Authorization failed: ${error.message}`;
+  } finally {
+    deviceAuthorizationPending = false;
+    controls.settingsSave.disabled = false;
+    controls.deviceAuthFallback.hidden = true;
+    updateOracleMode();
+  }
+});
 
 for (const tab of document.querySelectorAll('.tab')) {
   tab.addEventListener('click', () => {
@@ -427,6 +483,9 @@ async function loadSettings() {
   profileRoot = controls.output.value || 'dt_downloads';
   applyConsoleProfile();
   updateOracleMode();
+  if (settings.installationId) {
+    controls.deviceAuthStatus.textContent = `Authorized${settings.authorizedUser ? ` as ${settings.authorizedUser}` : ''}. This installation has its own credential.`;
+  }
 }
 controls.consoleSelect.addEventListener('change', applyConsoleProfile);
 loadSettings();
