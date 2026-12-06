@@ -262,7 +262,7 @@ class UploadServer(
             detectDataAddress(packet.address)
             val common = "HTTP/1.1 200 Ok\n" +
                 "host-id:${config.hostId}\n" +
-                "host-request-port:${config.commandPort}\n" +
+                "host-request-port:${config.advertisedCommandPort}\n" +
                 "device-discovery-protocol-version:00030010\n"
             val reply = if (verb == "SRCH") {
                 common + "host-type:PS5\nhost-name:${config.hostName}\nsystem-version:${config.systemVersion}\n"

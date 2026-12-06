@@ -14,6 +14,13 @@ data class AppSettings(
     val preferIpv6: Boolean = false,
     val systemVersion: String = "14200007",
     val rootNoticeHidden: Boolean = false,
+    val bridgeEnabled: Boolean = false,
+    val sshAlias: String = "tomate",
+    val bridgeHost: String = "192.168.75.194",
+    val bridgeUser: String = "u0_a86",
+    val bridgePort: Int = 8022,
+    val bridgeKeyPath: String = "~/.ssh/id_ed25519",
+    val phoneAddressOverride: String = "",
 ) {
     fun toProperties(): Properties = Properties().apply {
         setProperty("useRemoteOracle", useRemoteOracle.toString())
@@ -25,6 +32,13 @@ data class AppSettings(
         setProperty("preferIpv6", preferIpv6.toString())
         setProperty("systemVersion", systemVersion)
         setProperty("rootNoticeHidden", rootNoticeHidden.toString())
+        setProperty("bridgeEnabled", bridgeEnabled.toString())
+        setProperty("sshAlias", sshAlias)
+        setProperty("bridgeHost", bridgeHost)
+        setProperty("bridgeUser", bridgeUser)
+        setProperty("bridgePort", bridgePort.toString())
+        setProperty("bridgeKeyPath", bridgeKeyPath)
+        setProperty("phoneAddressOverride", phoneAddressOverride)
     }
 
     companion object {
@@ -45,6 +59,13 @@ data class AppSettings(
                 preferIpv6 = props.getProperty("preferIpv6", "false").toBoolean(),
                 systemVersion = props.getProperty("systemVersion", "14200007"),
                 rootNoticeHidden = props.getProperty("rootNoticeHidden", "false").toBoolean(),
+                bridgeEnabled = props.getProperty("bridgeEnabled", "false").toBoolean(),
+                sshAlias = props.getProperty("sshAlias", "tomate"),
+                bridgeHost = props.getProperty("bridgeHost", "192.168.75.194"),
+                bridgeUser = props.getProperty("bridgeUser", "u0_a86"),
+                bridgePort = props.getProperty("bridgePort", "8022").toIntOrNull() ?: 8022,
+                bridgeKeyPath = props.getProperty("bridgeKeyPath", "~/.ssh/id_ed25519"),
+                phoneAddressOverride = props.getProperty("phoneAddressOverride", ""),
             )
         }
 

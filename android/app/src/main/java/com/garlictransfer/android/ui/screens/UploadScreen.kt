@@ -46,6 +46,8 @@ import com.garlictransfer.android.R
 import com.garlictransfer.android.db.AndroidSqlDbFactory
 import com.garlictransfer.android.root.Ports
 import com.garlictransfer.android.root.RootHelper
+import com.garlictransfer.android.bridge.BridgeConnection
+import com.garlictransfer.android.bridge.BridgeStatus
 import com.garlictransfer.android.session.Profiles
 import com.garlictransfer.android.settings.AppSettings
 import com.garlictransfer.android.ui.LocalSnackbarHostState
@@ -130,6 +132,11 @@ class UploadViewModel(application: Application) : AndroidViewModel(application) 
         val settings = AppSettings.load(getApplication())
         val blocked = Ports.lowPortsBlocked()
         ui = ui.copy(lowPortsBlocked = blocked)
+        if (settings.bridgeEnabled) {
+            if (BridgeConnection.state.value is BridgeStatus.Prepared || BridgeConnection.state.value is BridgeStatus.Ready) launchService()
+            else ui = ui.copy(message = "Conecte o GarlicTransfer Bridge nas Configurações antes de iniciar o upload.")
+            return
+        }
         if (blocked || !settings.rootNoticeHidden) {
             ui = ui.copy(showRootDialog = true)
         } else {
@@ -195,6 +202,7 @@ fun UploadScreen(vm: UploadViewModel = viewModel()) {
     val ui = vm.ui
     val uploadState by UploadController.state.collectAsState()
     val uploadLog by UploadController.log.collectAsState()
+    val bridgeState by BridgeConnection.state.collectAsState()
     val snackbar = LocalSnackbarHostState.current
     LaunchedEffect(Unit) { vm.refresh() }
     LaunchedEffect(ui.message) {
@@ -228,7 +236,9 @@ fun UploadScreen(vm: UploadViewModel = viewModel()) {
                         Icon(Icons.Outlined.Shield, contentDescription = null, tint = MaterialTheme.colorScheme.onErrorContainer)
                         Spacer(Modifier.width(12.dp))
                         Text(
-                            stringResource(R.string.upload_banner),
+                            if (bridgeState is BridgeStatus.Prepared || bridgeState is BridgeStatus.Ready)
+                                "O Android bloqueia as portas privilegiadas locais; GarlicTransfer está usando a ponte Fire Stick."
+                            else stringResource(R.string.upload_banner),
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onErrorContainer,
                         )

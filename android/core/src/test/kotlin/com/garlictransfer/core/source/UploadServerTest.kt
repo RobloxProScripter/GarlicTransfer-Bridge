@@ -82,6 +82,22 @@ class UploadServerTest {
     }
 
     @Test
+    fun `bridge listeners use high ports but discovery advertises the bridge endpoint`() {
+        val cmd = TestPorts.take(); val data = TestPorts.take(); val ddp = TestPorts.take()
+        val config = newConfig(cmd, data, ddp, File(tempDir, "metadata.db"), tempDir).copy(
+            advertisedCommandPort = 1004,
+            advertiseAddress = "192.168.75.194",
+        )
+        startServer(config, Events()).use { server ->
+            val reply = udpExchange(ddp, "LAUNCH4 * HTTP/1.1\ndevice-discovery-protocol-version:00030000\n")
+            val fields = reply.lines().drop(1).filter { ":" in it }.associate { it.substringBefore(":") to it.substringAfter(":") }
+            assertEquals("1004", fields["host-request-port"])
+            assertEquals("00000000000000000000ffffc0a84bc2", fields["host-address"])
+            assertEquals(cmd, server.config.commandPort)
+        }
+    }
+
+    @Test
     fun `unknown discovery verbs are ignored`() {
         val cmd = TestPorts.take(); val data = TestPorts.take(); val ddp = TestPorts.take()
         val events = Events()

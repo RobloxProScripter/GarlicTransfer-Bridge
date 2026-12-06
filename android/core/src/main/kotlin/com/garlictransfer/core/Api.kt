@@ -59,6 +59,8 @@ data class UploadConfig(
     val assetsPath: String,
     val manifestPath: String = "$assetsPath/manifest.json",
     val commandPort: Int = 1004,
+    /** Port advertised to the console in DDP; differs when a bridge fronts this listener. */
+    val advertisedCommandPort: Int = commandPort,
     val dataPort: Int = 1005,
     val discoveryPort: Int = 1006,
     val oracleHost: String = "192.168.0.125",

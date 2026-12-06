@@ -16,6 +16,8 @@ import com.garlictransfer.android.MainActivity
 import com.garlictransfer.android.R
 import com.garlictransfer.android.db.AndroidSqlDbFactory
 import com.garlictransfer.android.root.RootHelper
+import com.garlictransfer.android.bridge.BridgeConnection
+import com.garlictransfer.android.bridge.BridgeStatus
 import com.garlictransfer.android.settings.AppSettings
 import com.garlictransfer.core.UploadConfig
 import com.garlictransfer.core.metadata.Metadata
@@ -93,7 +95,7 @@ class UploadService : Service() {
         super.onTaskRemoved(rootIntent)
     }
 
-    private fun host(profile: String, userId: String, userName: String, entryIds: List<Long>) {
+    private suspend fun host(profile: String, userId: String, userName: String, entryIds: List<Long>) {
         try {
             UploadController.setState(UploadState.Preparing)
             val settings = AppSettings.load(this)
@@ -115,10 +117,19 @@ class UploadService : Service() {
                 uploadManifest,
             )
             UploadController.appendLog("Upload metadata ready: ${entryIds.size} entr${if (entryIds.size == 1) "y" else "ies"} for $userName")
+            val bridge = if (settings.bridgeEnabled) {
+                BridgeConnection.state.value.let { it as? BridgeStatus.Prepared ?: it as? BridgeStatus.Ready }
+                    ?: throw IllegalStateException("GarlicTransfer Bridge está habilitada, mas não conectada. Abra Configurações e conecte ao Fire Stick.")
+            } else null
             val config = UploadConfig(
                 metadataPath = uploadMetadata.absolutePath,
                 assetsPath = profileDir.absolutePath,
                 manifestPath = uploadManifest.absolutePath,
+                commandPort = if (bridge != null) 11004 else 1004,
+                dataPort = if (bridge != null) 11005 else 1005,
+                discoveryPort = if (bridge != null) 11006 else 1006,
+                advertisedCommandPort = if (bridge != null) 1004 else 1004,
+                advertiseAddress = bridge?.fireStickIp,
                 oracleHost = settings.oracleHost,
                 oraclePort = settings.oraclePort,
                 systemVersion = settings.systemVersion,
@@ -129,10 +140,20 @@ class UploadService : Service() {
             } else {
                 null
             }
-            val newServer = UploadServer(config, AndroidSqlDbFactory, UploadController.listener(), deriver)
+            val controllerListener = UploadController.listener()
+            val listener = com.garlictransfer.core.TransferListener { event ->
+                when (event) {
+                    is com.garlictransfer.core.TransferEvent.PowerRequired -> if (bridge != null) BridgeConnection.transferStarted()
+                    is com.garlictransfer.core.TransferEvent.Done, is com.garlictransfer.core.TransferEvent.Error -> if (bridge != null) BridgeConnection.transferFinished()
+                    else -> Unit
+                }
+                controllerListener.onEvent(event)
+            }
+            val newServer = UploadServer(config, AndroidSqlDbFactory, listener, deriver)
             server = newServer
             UploadController.attach(newServer)
             newServer.start()
+            if (bridge != null) BridgeConnection.verifyUpload(this, settings, bridge.fireStickIp, bridge.phoneIp)
         } catch (failure: Exception) {
             UploadController.appendLog("Error: ${failure.message ?: failure.javaClass.simpleName}")
             UploadController.setState(UploadState.Error(failure.message ?: "the upload server failed to start"))
