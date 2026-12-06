@@ -56,26 +56,19 @@ Install and run on a connected device or emulator:
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
-## Upload and root (low port bindings)
+## Upload and network bridge
 
-Upload turns the phone into the transfer *source*: the console connects back to
-**TCP 1004** and **TCP 1005**, and discovery listens on **UDP 1006**. These ports are below
-1024, and Android's default `net.ipv4.ip_unprivileged_port_start` is 1024, so a normal app
-cannot bind them.
+Upload turns the phone into the transfer *source*. With GarlicTransfer Bridge enabled, the
+phone listens on TCP 11004/11005 and UDP 11006 while the rooted Fire Stick forwards the
+console-facing TCP 1004/1005 and UDP 1006. DDP and binary console responses announce the
+Fire Stick LAN address, so the PS5 connects through the bridge. The phone-root path remains
+available on devices that support the original local low-port binding method.
 
-When you start an upload, GarlicTransfer tells you this up front and offers three choices:
-
-- **Continue with root** — via libsu, the app runs
-  `sysctl -w net.ipv4.ip_unprivileged_port_start=1004`, which opens exactly ports
-  1004-1023 for unprivileged binding (and nothing below). The default is restored when the
-  transfer stops. Works with Magisk/KernelSU; if root is denied, the transfer aborts.
-- **Try without root** — some kernels (and some emulators) allow low ports directly; if the
-  bind fails, the app reports it.
-- **Cancel.**
-
-The upload screen also shows a persistent banner whenever the device blocks low ports, so
-the requirement is visible before you select anything. The Upload engine runs in a
-foreground service while hosting a transfer.
+Bridge setup and the one-time Termux permission steps are documented in `../bridge/README.md`.
+The upload engine and bridge controls run as foreground services. A debug APK is built by
+the `Android Bridge APK` GitHub Actions workflow; the APK is debug-signed, not release-signed.
+A real PS5 transfer and RUN_COMMAND behavior from the installed APK still need on-device
+validation.
 
 ## Layout
 
