@@ -60,6 +60,13 @@ sealed interface BridgeStatus {
     data class Failed(override val message: String) : BridgeStatus
 }
 
+data class BridgeEndpoint(val fireStickIp: String, val phoneIp: String)
+fun BridgeStatus.endpoint(): BridgeEndpoint? = when (this) {
+    is BridgeStatus.Prepared -> BridgeEndpoint(fireStickIp, phoneIp)
+    is BridgeStatus.Ready -> BridgeEndpoint(fireStickIp, phoneIp)
+    else -> null
+}
+
 object BridgeConnection {
     private val mutex = Mutex()
     private val _state = kotlinx.coroutines.flow.MutableStateFlow<BridgeStatus>(BridgeStatus.Disconnected)
@@ -176,7 +183,7 @@ object BridgeConnection {
     fun transferStarted() { _state.value = BridgeStatus.Transferring }
     fun transferFinished() {
         val old = _state.value
-        if (old is BridgeStatus.Ready || old is BridgeStatus.Transferring) _state.value = BridgeStatus.Ready(old.fireStickIp, old.phoneIp)
+        old.endpoint()?.let { _state.value = BridgeStatus.Ready(it.fireStickIp, it.phoneIp) }
     }
 
     private suspend fun installAndStart(context: Context, alias: String, phoneIp: String) {

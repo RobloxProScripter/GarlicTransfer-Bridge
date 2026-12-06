@@ -17,7 +17,7 @@ import com.garlictransfer.android.R
 import com.garlictransfer.android.db.AndroidSqlDbFactory
 import com.garlictransfer.android.root.RootHelper
 import com.garlictransfer.android.bridge.BridgeConnection
-import com.garlictransfer.android.bridge.BridgeStatus
+import com.garlictransfer.android.bridge.endpoint
 import com.garlictransfer.android.settings.AppSettings
 import com.garlictransfer.core.UploadConfig
 import com.garlictransfer.core.metadata.Metadata
@@ -118,7 +118,7 @@ class UploadService : Service() {
             )
             UploadController.appendLog("Upload metadata ready: ${entryIds.size} entr${if (entryIds.size == 1) "y" else "ies"} for $userName")
             val bridge = if (settings.bridgeEnabled) {
-                BridgeConnection.state.value.let { it as? BridgeStatus.Prepared ?: it as? BridgeStatus.Ready }
+                BridgeConnection.state.value.endpoint()
                     ?: throw IllegalStateException("GarlicTransfer Bridge está habilitada, mas não conectada. Abra Configurações e conecte ao Fire Stick.")
             } else null
             val config = UploadConfig(
@@ -128,7 +128,7 @@ class UploadService : Service() {
                 commandPort = if (bridge != null) 11004 else 1004,
                 dataPort = if (bridge != null) 11005 else 1005,
                 discoveryPort = if (bridge != null) 11006 else 1006,
-                advertisedCommandPort = if (bridge != null) 1004 else 1004,
+                advertisedCommandPort = 1004,
                 advertiseAddress = bridge?.fireStickIp,
                 oracleHost = settings.oracleHost,
                 oraclePort = settings.oraclePort,
